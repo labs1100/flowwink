@@ -14,6 +14,8 @@ import type { ExecuteAuth, ExecuteOutcome, ExecuteRequest } from './types.ts';
 import { blocksShapeError, normalizeBlockData, normalizeBlocks, validateBlockData } from '../normalize-blocks.ts';
 import { planImport, readImageHeader, isGlb } from '../media/import-plan.ts';
 import { normalizeSkillArgs } from '../skill-aliases.ts';
+import { applyRpcParamAliases } from './rpc-param-aliases.ts';
+import { chatDialsFrom, chatReach, type ArticleFacts } from '../kb/chat-reach.ts';
 import { buildUnknownParameterBounce } from '../skills/parameter-contract.ts';
 import { isTransportKey } from '../skills/parameter-contract.ts';
 import { callWakesModule, moduleWakeAuditRow, moduleWakeNote } from '../modules/module-wake.ts';
@@ -1538,17 +1540,9 @@ export async function executeSkillRequest(input: ExecuteRequest, auth: ExecuteAu
           for (const [k, v] of Object.entries(cleanedArgs)) {
             rpcArgs[k.startsWith('p_') ? k : `p_${k}`] = v;
           }
-          // Backward-compatible aliases for mcp_global_search (query/limit → search_query/result_limit).
-          if (fnName === 'mcp_global_search') {
-            if (rpcArgs.p_search_query === undefined && rpcArgs.p_query !== undefined) {
-              rpcArgs.p_search_query = rpcArgs.p_query;
-            }
-            if (rpcArgs.p_result_limit === undefined && rpcArgs.p_limit !== undefined) {
-              rpcArgs.p_result_limit = rpcArgs.p_limit;
-            }
-            delete rpcArgs.p_query;
-            delete rpcArgs.p_limit;
-          }
+          // The names agents reach for (find_in_content's query/phrase → p_text,
+          // mcp_global_search's query/limit), one table: rpc-param-aliases.ts.
+          rpcArgs = applyRpcParamAliases(fnName, rpcArgs);
         }
 
         const { data: rpcData, error: rpcErr } = await supabase.rpc(fnName, rpcArgs);
@@ -7554,6 +7548,30 @@ async function executeKbAction(
   const sameLanguage = (a: unknown, b: string) =>
     String(a ?? '').toLowerCase().split('-')[0] === b.split('-')[0];
 
+  // What a write means for the visitor chat, from this instance's own dials
+  // (kb/chat-reach.ts): whether this article reaches it, why not, and how many
+  // articles the chat reads now. Read after the write; a failed read adds
+  // nothing rather than failing a write that happened.
+  const withChatReach = async (answer: Record<string, unknown>, articleId: string): Promise<Record<string, unknown>> => {
+    try {
+      const [settingsRes, articleRes, countRes] = await Promise.all([
+        supabase.from('site_settings').select('key, value').in('key', ['modules', 'chat']),
+        supabase.from('kb_articles').select('is_published, visibility, include_in_chat').eq('id', articleId).maybeSingle(),
+        supabase.from('kb_articles').select('id', { count: 'exact', head: true })
+          .eq('is_published', true).eq('visibility', 'public')
+          .or('include_in_chat.is.null,include_in_chat.eq.true'),
+      ]);
+      if (settingsRes.error || articleRes.error || !articleRes.data) return answer;
+      const byKey = Object.fromEntries(((settingsRes.data ?? []) as Array<{ key: string; value: unknown }>).map((r) => [r.key, r.value]));
+      const dials = chatDialsFrom(byKey.modules, byKey.chat);
+      const reach = chatReach(dials, articleRes.data as ArticleFacts);
+      const readsCount = dials.moduleOn && dials.readsKnowledgeBase && !countRes.error;
+      return { ...answer, site_chat: { ...reach, ...(readsCount ? { articles_it_reads: countRes.count ?? 0 } : {}) } };
+    } catch {
+      return answer;
+    }
+  };
+
   if (action === 'list') {
     const { category, is_published } = args as any;
     const wantedLocale = normLocale((args as any).locale);
@@ -7811,7 +7829,7 @@ async function executeKbAction(
       ...(translationGroupId ? { translation_group_id: translationGroupId } : {}),
     }).select('*').single();
     if (error) throw new Error(`Create KB article failed: ${error.message}`);
-    return {
+    return withChatReach({
       article_id: data.id,
       slug: data.slug,
       title: data.title,
@@ -7825,7 +7843,7 @@ async function executeKbAction(
       ...(data.is_published
         ? {}
         : { note: 'Saved as DRAFT — not indexed, invisible to visitors and chat. Re-run with publish:true or ask an admin to publish.' }),
-    };
+    }, data.id);
   }
 
   // Resolve article_id from slug OR title if missing — common when an agent
@@ -7911,7 +7929,7 @@ async function executeKbAction(
       .update({ ...stripInternalFields(updateData), updated_at: new Date().toISOString() })
       .eq('id', article_id).select('id, title, slug, is_published').single();
     if (error) throw new Error(`Update KB article failed: ${error.message}`);
-    return {
+    return withChatReach({
       article_id: data.id,
       title: data.title,
       slug: data.slug,
@@ -7920,7 +7938,7 @@ async function executeKbAction(
       ...(data.is_published
         ? {}
         : { note: 'Article is still a DRAFT — not indexed, invisible to visitors and chat. Run action=publish or ask an admin to publish.' }),
-    };
+    }, data.id);
   }
 
   if (action === 'publish') {
@@ -7930,7 +7948,7 @@ async function executeKbAction(
       .update({ is_published: true, updated_at: new Date().toISOString() })
       .eq('id', article_id).select('id, title, slug').single();
     if (error) throw new Error(`Publish failed: ${error.message}`);
-    return { article_id: data.id, slug: data.slug, status: 'published' };
+    return withChatReach({ article_id: data.id, slug: data.slug, status: 'published' }, data.id);
   }
 
   if (action === 'unpublish') {
@@ -7940,7 +7958,7 @@ async function executeKbAction(
       .update({ is_published: false, updated_at: new Date().toISOString() })
       .eq('id', article_id).select('id, title').single();
     if (error) throw new Error(`Unpublish failed: ${error.message}`);
-    return { article_id: data.id, status: 'unpublished' };
+    return withChatReach({ article_id: data.id, status: 'unpublished' }, data.id);
   }
 
   return { error: `Unknown KB action: ${action}` };
@@ -19957,7 +19975,10 @@ async function executeLintSkill(
   supabase: SupabaseClient,
   args: Record<string, unknown>,
 ): Promise<unknown> {
-  const targetName = typeof args.skill_name === 'string' ? args.skill_name.trim() : '';
+  // "all" / "*" is how an agent asks for every skill (nordbrygg, 2026-12-03:
+  // skill_name "all", twice, answered "not found"). It is the same as none.
+  const rawTarget = typeof args.skill_name === 'string' ? args.skill_name.trim() : '';
+  const targetName = /^(all|\*|every|any)$/i.test(rawTarget) ? '' : rawTarget;
   const includePassing = args.include_passing === true;
 
   // 1. Load skill(s).
@@ -20037,6 +20058,7 @@ async function executeLintSkill(
     // whole and the rest counted by rule (shapeLintReports, 2026-11-29).
     ...shapeLintReports(filtered, {
       full: Boolean(targetName) || includePassing || args.full === true,
+      single: Boolean(targetName),
       summaryOnly: args.summary_only === true,
     }),
   };
