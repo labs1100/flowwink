@@ -1,5 +1,6 @@
-import { useEffect, type ReactNode, type DragEvent } from 'react';
-import { useSidebar } from '@/components/ui/sidebar';
+import type { ReactNode, DragEvent } from 'react';
+import { PanelRight } from 'lucide-react';
+import { cn } from '@/lib/utils';
 
 /**
  * The frame FlowChat and Flowwork share — one layout, two assistants.
@@ -7,13 +8,13 @@ import { useSidebar } from '@/components/ui/sidebar';
  *   ┌▪┬ sessions ┬──────────── chat column ─────────────┬ panel ───────┐
  *   │▪│ (left)   │ header: icon · title      · actions  │ overview /   │
  *   │▪│          │ body: hero or messages + composer    │ output open  │
- *    ↑ the admin menu folds to icons while you chat
  *
- * Sessions on the left, where Claude and ChatGPT keep them; the admin menu
- * folds to its icon rail on the way in (the pinned pages in the top bar
- * still switch pages in one click), so the right side is free for the
- * session's overview and its outputs (design: flowchat-flowwork-layout,
+ * Sessions on the left, where Claude and ChatGPT keep them, and the session's
+ * overview and its outputs on the right (design: flowchat-flowwork-layout,
  * 2026-10-30). Both pages used to build this frame themselves and drifted.
+ * The admin menu stays as the person left it: it used to fold to icons on the
+ * way in, and switching between a chat and a page made the menu jump
+ * (2026-12-12). Whoever wants the room folds it themselves.
  */
 export function ChatShell({
   icon,
@@ -22,6 +23,7 @@ export function ChatShell({
   actions,
   sessions,
   aside,
+  panel,
   children,
   onDrop,
 }: {
@@ -34,17 +36,11 @@ export function ChatShell({
   sessions?: ReactNode;
   /** Usually <ChatSidePanel …/>: the session's overview and its outputs. */
   aside?: ReactNode;
+  /** The panel's show/hide button, last in the head as on every surface. */
+  panel?: { open: boolean; onToggle: () => void };
   children: ReactNode;
   onDrop?: (e: DragEvent) => void;
 }) {
-  // Fold the admin menu to icons on the way in. Each admin page mounts its
-  // own layout, so leaving the chat brings the menu back as it was; expanding
-  // it while chatting is respected — this runs once, on arrival.
-  const { open, setOpen, isMobile } = useSidebar();
-  useEffect(() => {
-    if (!isMobile && open) setOpen(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
   return (
     // AdminLayout pads its <main> with p-8; the chat runs edge to edge and
     // fills exactly the main's height (100% + the 2×2rem padding taken back).
@@ -63,7 +59,29 @@ export function ChatShell({
             </div>
             {mobileSessions && <div className="md:hidden">{mobileSessions}</div>}
           </div>
-          {actions && <div className="flex items-center gap-1.5 flex-wrap justify-end">{actions}</div>}
+          {/* The actions may wrap on a narrow column; the panel button keeps
+              its place, last on the first line, as on every surface. */}
+          <div className="flex min-w-0 items-center gap-1.5">
+            {actions && <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">{actions}</div>}
+            {panel && (
+              <>
+                <span aria-hidden="true" className="mx-0.5 h-5 w-px shrink-0 bg-border" />
+                <button
+                  type="button"
+                  onClick={panel.onToggle}
+                  aria-pressed={panel.open}
+                  aria-label={panel.open ? 'Hide the overview' : 'Show the overview'}
+                  title="Overview and outputs"
+                  className={cn(
+                    'flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground',
+                    panel.open && 'bg-muted text-foreground',
+                  )}
+                >
+                  <PanelRight className="h-4 w-4" />
+                </button>
+              </>
+            )}
+          </div>
         </div>
         <div className="flex-1 flex flex-col min-h-0">{children}</div>
       </div>
